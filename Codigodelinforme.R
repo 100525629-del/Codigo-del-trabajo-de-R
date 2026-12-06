@@ -297,3 +297,172 @@ as.data.frame(prop.table(tabla, margin = 1) * 100) |>
   scale_fill_manual(values = c("#3182BD", "#969696", "#FD8D3C")) +
   labs(x = "Resultado al descanso", y = "% de partidos", fill = "Resultado final") +
   theme_minimal()
+
+#  5. NUEVAS VARIABLES
+
+# ---- 5.1 Variables para la regresión: diferencias local - visitante ----
+liga <- liga |>
+  mutate(
+    DifGoles       = FTHG - FTAG,
+    DifTirosPuerta = HST - AST,
+    DifTirosFuera  = (HS - HST) - (AS - AST),
+    DifCorners     = HC - AC,
+    DifFaltas      = HF - AF,
+    DifAmarillas   = HY - AY,
+    DifRojas       = HR - AR
+  )
+# Modelo final: solo variables significativas (p < 0,05)
+modelo_final <- lm(DifGoles ~ DifTirosPuerta + DifCorners + DifRojas, data = liga)
+summary(modelo_final)
+round(confint(modelo_final), 3)
+
+# Figura 13: coeficientes del modelo final con IC al 95 %
+nombres <- c("(Intercept)"    = "Intercepto (ventaja local)",
+             "DifTirosPuerta" = "Dif. tiros a puerta",
+             "DifCorners"     = "Dif. córners",
+             "DifRojas"       = "Dif. tarjetas rojas")
+coefs <- data.frame(Variable = names(coef(modelo_final)),
+                    Estimacion = coef(modelo_final),
+                    Inferior = confint(modelo_final)[, 1],
+                    Superior = confint(modelo_final)[, 2]) |>
+  mutate(Variable = factor(nombres[Variable], levels = rev(nombres)))
+
+ggplot(coefs, aes(Estimacion, Variable)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_errorbarh(aes(xmin = Inferior, xmax = Superior), height = 0.2, colour = "#3182BD") +
+  geom_point(size = 3, colour = "#3182BD") +
+  geom_text(aes(label = format(round(Estimacion, 2), decimal.mark = ",")),
+            vjust = -1, size = 3.5) +
+  labs(x = "Efecto sobre la diferencia de goles (goles)", y = NULL) +
+  theme_minimal(base_size = 12)
+ggsave("figura13_coeficientes.png", width = 8, height = 4.5, dpi = 300)
+
+# Figura 14: histograma de residuos
+data.frame(Residuo = residuals(modelo_final)) |>
+  ggplot(aes(Residuo)) +
+  geom_histogram(binwidth = 0.5, fill = "#3182BD", colour = "white") +
+  labs(x = "Residuo (goles)", y = "Nº de partidos") +
+  theme_minimal(base_size = 12)
+ggsave("figura14_histograma_residuos.png", width = 7, height = 4.5, dpi = 300)
+
+# Figura 15: residuos frente a valores predichos
+data.frame(Predicho = fitted(modelo_final), Residuo = residuals(modelo_final)) |>
+  ggplot(aes(Predicho, Residuo)) +
+  geom_point(alpha = 0.5, colour = "#3182BD") +
+  geom_hline(yintercept = 0, colour = "#D7301F") +
+  labs(x = "Diferencia de goles predicha", y = "Residuo (goles)") +
+  theme_minimal(base_size = 12)
+ggsave("figura15_residuos_predichos.png", width = 7, height = 4.5, dpi = 300)
+
+
+# ---- 5.2 Tabla de equipos para el clustering (20 filas) ----
+local <- liga |> transmute(
+  Equipo = HomeTeam, GF = FTHG, GC = FTAG, T = HS, TP = HST, C = HC,
+  F = HF, Y = HY, P = case_when(FTR == "H" ~ 3, FTR == "D" ~ 1, TRUE ~ 0))
+
+visit <- liga |> transmute(
+  Equipo = AwayTeam, GF = FTAG, GC = FTHG, T = AS, TP = AST, C = AC,
+  F = AF, Y = AY, P = case_when(FTR == "A" ~ 3, FTR == "D" ~ 1, TRUE ~ 0))
+
+equipos <- bind_rows(local, visit) |>
+  group_by(Equipo) |>
+  summarise(
+    GolesFavor  = mean(GF),
+    GolesContra = mean(GC),
+    Tiros       = mean(T),
+    TirosPuerta = mean(TP),
+    Precision   = sum(TP) / sum(T) * 100,   # % de tiros que van a puerta
+    Eficacia    = sum(GF) / sum(TP) * 100,  # % de tiros a puerta que son gol
+    Corners     = mean(C),
+    Faltas      = mean(F),
+    Amarillas   = mean(Y),
+    Puntos      = sum(P)                    
+  ) |>
+  as.data.frame()
+rownames(equipos) <- equipos$Equipo
+equipos |> mutate(across(where(is.numeric), ~ round(.x, 2)))
+
+
+# Variables de estilo de juego (sin los puntos) y estandarización
+datos    <- equipos |> select(-Equipo, -Puntos)
+datos.st <- scale(datos)
+
+# Clustering jerárquico (Ward) 
+d   <- dist(datos.st, method = "euclidean")
+fit <- hclust(d, method = "ward.D2")
+
+# Alturas de las últimas fusiones (para justificar el número de grupos)
+round(rev(fit$height)[1:5], 2)
+
+grupos_jer <- cutree(fit, k = 3)
+colores    <- c("#3182BD", "#D7301F", "#31A354")   # Grupo 1, 2 y 3
+
+# Figura 16: dendrograma con 3 grupos recuadrados
+png("figura16_dendrograma.png", width = 9, height = 6, units = "in", res = 300)
+plot(fit, labels = rownames(datos), cex = 0.9, main = "",
+     xlab = "", sub = "", ylab = "Distancia (Ward)")
+rect.hclust(fit, k = 3, border = colores[unique(grupos_jer[fit$order])])
+dev.off()
+graphics.off()
+
+figura16()
+png("figura16_dendrograma.png", width = 9, height = 6, units = "in", res = 300)
+figura16()
+dev.off()
+
+# ---- Figura 17: gráfico del codo (k-means) ----
+n   <- nrow(datos.st)
+SSW <- vector(mode = "numeric", length = 10)
+SSW[1] <- (n - 1) * sum(apply(datos.st, 2, var))
+set.seed(123)
+for (i in 2:10) SSW[i] <- sum(kmeans(datos.st, centers = i, nstart = 25)$withinss)
+round(SSW, 1)
+
+figura17 <- function() {
+  plot(1:10, SSW, type = "b", pch = 19, col = "steelblue4",
+       xlab = "Número de grupos", ylab = "Suma de cuadrados dentro de los grupos")
+}
+figura17()
+png("figura17_codo.png", width = 7, height = 4.5, units = "in", res = 300)
+figura17()
+dev.off()
+
+# ---- K-means con 3 grupos y comparación con el jerárquico ----
+set.seed(123)
+clusters3 <- kmeans(datos.st, centers = 3, nstart = 25)
+table(Jerarquico = grupos_jer, Kmeans = clusters3$cluster)
+
+# ---- Tablas 18 y 19 ----
+equipos$Grupo <- grupos_jer
+
+equipos |> arrange(Grupo, desc(Puntos)) |> select(Grupo, Equipo, Puntos)   # Tabla 18
+
+equipos |>                                                                # Tabla 19
+  group_by(Grupo) |>
+  summarise(Equipos = n(), across(GolesFavor:Puntos, mean)) |>
+  mutate(across(where(is.double), ~ round(.x, 2))) |>
+  as.data.frame()
+
+round(t(aggregate(datos.st, by = list(grupos_jer), FUN = mean)), 2)      # centroides
+
+# ---- Figura 18: variables dos a dos por grupo ----
+figura18 <- function() {
+  pairs(datos[, c("GolesFavor", "GolesContra", "Tiros", "Precision", "Eficacia", "Faltas")],
+        col = colores[grupos_jer], pch = 19, cex = 1.3)
+}
+figura18()
+png("figura18_pairs.png", width = 9, height = 9, units = "in", res = 300)
+figura18()
+dev.off()
+
+# ---- Figura 19: puntos por equipo y grupo ----
+equipos |>
+  mutate(Grupo = factor(Grupo, labels = c("Grupo 1", "Grupo 2", "Grupo 3"))) |>
+  ggplot(aes(Puntos, fct_reorder(Equipo, Puntos), fill = Grupo)) +
+  geom_col() +
+  geom_text(aes(label = Puntos), hjust = -0.2, size = 3.2) +
+  scale_fill_manual(values = colores) +
+  labs(x = "Puntos en la temporada", y = NULL, fill = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+ggsave("figura19_puntos_grupo.png", width = 8, height = 7, dpi = 300)
